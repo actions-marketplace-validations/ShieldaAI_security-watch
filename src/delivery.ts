@@ -309,6 +309,32 @@ function newsSignalLine(a: Assessment): string[] {
   return parts.length ? [single(`News signals: ${parts.join('; ')}`, 300)] : [];
 }
 
+/** SecurityContext's exploit signals for the finding's CVE, when looked up. Dates and counts only. */
+function exploitSignalsLine(a: Assessment): string[] {
+  const signals = a.exploit_signals;
+  if (!signals || typeof signals !== 'object') return [];
+  const count = Number.isSafeInteger(signals.public_exploits) ? signals.public_exploits : 0;
+  const parts = [
+    ...(signals.vulncheck_kev ? [`on VulnCheck's known exploited list since ${signals.vulncheck_kev}`] : []),
+    ...(signals.initial_access ? [`initial-access exploit published ${signals.initial_access}`] : []),
+    ...(count
+      ? [
+          `${count >= 100 ? 'at least 100' : count} public exploit(s) or proof(s) of concept${signals.first_public_exploit ? `, the first ${signals.first_public_exploit}` : ''}`,
+        ]
+      : []),
+    ...(signals.nuclei_template ? ['a nuclei detection template exists'] : []),
+    ...(signals.hackerone_reports ? [`${signals.hackerone_reports} HackerOne report(s)`] : []),
+  ];
+  return parts.length
+    ? [
+        single(
+          `Exploit signals for ${signals.cve} (SecurityContext, ${signals.checked}): ${parts.join('; ')}`,
+          300,
+        ),
+      ]
+    : [];
+}
+
 /** FIRST's EPSS for the finding's CVE, when looked up. Numbers only. */
 function epssLine(a: Assessment): string[] {
   const epss = a.epss;
@@ -368,6 +394,7 @@ export function notificationText(job: Notification): { subject: string; text: st
     ...(a.exploited ? ['Known exploitation reported.'] : []),
     ...newsSignalLine(a),
     ...epssLine(a),
+    ...exploitSignalsLine(a),
     ...mitigationLines(a),
     `Summary: ${single(a.summary, 750)}`,
   ];
@@ -453,6 +480,7 @@ export function digestText(jobs: Notification[]): { subject: string; text: strin
       `Applicability: ${single(a.applicability, 40)}; source: ${single(a.source_severity, 40)}`,
       ...newsSignalLine(a),
       ...epssLine(a),
+      ...exploitSignalsLine(a),
       ...mitigationLines(a),
       ...(a.news_analysis
         ? [
@@ -535,6 +563,8 @@ export interface DeliveryOptions {
   signal?: AbortSignal;
   /** Where destination secrets are read from. Defaults to the process environment. */
   credentials?: Readonly<Record<string, string | undefined>>;
+  /** Where console alerts are written. Defaults to standard output. */
+  consoleWriter?: (text: string) => void;
 }
 
 /**
@@ -676,7 +706,25 @@ export async function deliverPending(
       finish('failed', 'Invalid saved notification payload');
       continue;
     }
-    if (item.channel === 'slack') {
+    if (item.channel === 'console') {
+      if (!config.notifications.console) {
+        finish('failed', 'Console destination is not configured');
+        continue;
+      }
+      try {
+        (settings.consoleWriter ?? ((value: string) => process.stdout.write(value)))(
+          // Terminal control sequences in advisory text must not reach the terminal, nor characters
+          // that reorder how the rest of a line is shown.
+          `\n=== ${text.subject} ===\n${text.text}\n`.replace(
+            /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+            '',
+          ),
+        );
+        finish('accepted');
+      } catch {
+        finish('unknown', 'Console output failed; the alert may not have been shown.');
+      }
+    } else if (item.channel === 'slack') {
       const settings = config.notifications.slack;
       const secret = settings ? credentials[settings.webhook_url_env] : undefined;
       if (!secret) {
